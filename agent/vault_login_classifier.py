@@ -235,6 +235,25 @@ def select_checkout_fills(classified: list[ClassifiedLoginControl], secret: dict
 INSPECTION_STAMP_ATTR = "data-hermes-vault-slot"
 
 
+def select_numbered_otp_controls(otp_controls: list[ClassifiedLoginControl]) -> list[ClassifiedLoginControl]:
+    """Match Apple's six explicitly numbered code inputs, which omit maxlength.
+
+    Require exactly six consecutive controls in one form (or all without a form),
+    and require all six labels in sequence. Never interpret scattered controls as
+    a split challenge based on type alone.
+    """
+    boxes = sorted(otp_controls, key=lambda c: c.control.index)
+    if len(boxes) != 6 or len({b.control.form_index for b in boxes}) != 1:
+        return []
+    if any(b.control.index != a.control.index + 1 for a, b in itertools.pairwise(boxes)):
+        return []
+    if not all(b.control.type in ("text", "tel", "number") and re.search(
+            rf"\bverification code digit {i}$", _normalize_text(b.control.label))
+            for i, b in enumerate(boxes, 1)):
+        return []
+    return boxes
+
+
 def build_otp_fills(otp_controls: list[ClassifiedLoginControl], code: str) -> list[dict[str, Any]]:
     """One fill per box. Default: the single best-scoring code field takes the whole code.
 
