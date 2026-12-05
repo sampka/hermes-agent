@@ -163,7 +163,7 @@ def _holds_checked_session(task_id: str, checked: Optional[str]) -> bool:
 
 
 @contextmanager
-def _stamps_removed(task_id: str, nonce: str) -> Iterator[None]:
+def _stamps_removed(task_id: str, nonce: str, *, context_id: Optional[int] = None) -> Iterator[None]:
     """Remove the stamps of the inspection ``nonce`` on every exit of the operation that made them.
 
     Each operation stamps under its own attribute name, so nothing else ever removes them, and a
@@ -177,7 +177,10 @@ def _stamps_removed(task_id: str, nonce: str) -> Iterator[None]:
     try:
         yield
     finally:
-        _eval_js(task_id, build_unstamp_js(nonce))
+        if context_id is None:
+            _eval_js(task_id, build_unstamp_js(nonce))
+        else:
+            _eval_js(task_id, build_unstamp_js(nonce), context_id=context_id)
 
 
 @contextmanager
@@ -219,19 +222,21 @@ def _eval_channel(task_id: str) -> tuple[Any, Optional[str], Optional[dict[str, 
     return page, pin.session, None
 
 
-def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
-    """Evaluate NON-SECRET JS on the current page (inspection, origin reads): on the plugin browser
-    holding the task's page, else over the task's CDP supervisor. Without either the call reports it."""
+def _eval_js(task_id: str, expression: str, *, context_id: Optional[int] = None) -> dict[str, Any]:
+    """Evaluate NON-SECRET JS on the pinned page, or in a checked CDP frame context."""
     page, session, refusal = _eval_channel(task_id)
     if refusal is not None:
         return refusal
+    if context_id is not None and (page is not None or session is None):
+        return dict(_MOVED)
     if page is not None:
         return _page_eval(page, task_id, expression, secret=False)
     supervisor = _ensure_supervisor(task_id)
     if supervisor is None:
         return {"success": False, "error": "no supervised browser session for this task; open the page with "
                                            "browser_exec first"}
-    sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False)
+    context = {"context_id": context_id} if context_id is not None else {}
+    sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False, **context)
     if sup.get("ok"):
         return {"success": True, "result": sup.get("result")}
     return {"success": False, "error": str(sup.get("error") or "evaluate failed")}
@@ -261,7 +266,7 @@ def _ensure_supervisor(task_id: str):
         return None
 
 
-def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
+def _eval_js_secret(task_id: str, expression: str, *, context_id: Optional[int] = None) -> dict[str, Any]:
     """Evaluate a SECRET-BEARING JS expression. Supervisor CDP-WS only.
 
     Fails closed: there is deliberately NO subprocess path, because that would
@@ -275,6 +280,8 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
     page, session, refusal = _eval_channel(task_id)
     if refusal is not None:
         return refusal
+    if context_id is not None and (page is not None or session is None):
+        return dict(_MOVED)
     supervisor = None
     if page is None:
         try:
@@ -300,7 +307,8 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
     if page is not None:
         return _page_eval(page, task_id, expression, secret=True)
     try:
-        sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False)
+        context = {"context_id": context_id} if context_id is not None else {}
+        sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False, **context)
     except Exception as exc:  # health: allow BLE001 -- its text can quote the expression, i.e. the secret
         logger.debug("vault fill: secret-bearing evaluate raised %s", type(exc).__name__)
         return {"success": False, "error_type": "eval_failed",
@@ -612,21 +620,79 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
             return _enter_code_on_page(backend, handle, meta, page.origin, effective_task_id, nonce)
 
 
+_APPLE_ACCOUNT_ORIGIN = "https://account.apple.com"
+_APPLE_CODE_ORIGIN = "https://idmsa.apple.com"
+
+
+def _apple_code_context(task_id: str) -> Optional[int]:
+    page, session, refusal = _eval_channel(task_id)
+    if page is not None or session is None or refusal is not None:
+        return None
+    supervisor = _ensure_supervisor(task_id)
+    if supervisor is None:
+        return None
+    return supervisor.isolated_child_context(session_id=session, top_origin=_APPLE_ACCOUNT_ORIGIN,
+                                             child_origin=_APPLE_CODE_ORIGIN)
+
+
+def _guard_apple_code_frame(expression: str) -> str:
+    # Recheck the embedder and document origin inside the same expression as the write.
+    return ('(() => { "use strict"; if (window === window.top || window.parent !== window.top || '
+            f'window.location.ancestorOrigins[0] !== {json.dumps(_APPLE_ACCOUNT_ORIGIN)} || '
+            f'window.origin !== {json.dumps(_APPLE_CODE_ORIGIN)} || '
+            f'window.location.origin !== {json.dumps(_APPLE_CODE_ORIGIN)}) '
+            'return { __proto__: null, refused: "origin_changed" }; return (' + expression + '); })()')
+
+
+def _try_apple_frame(task_id: str) -> Optional[str]:
+    frame = _apple_code_context(task_id)
+    if frame is None:
+        return None
+    nonce = secrets.token_hex(8)
+    with _stamps_removed(task_id, nonce, context_id=frame):
+        return _enter_code_on_page(None, "", None, _APPLE_CODE_ORIGIN, task_id, nonce, context_id=frame)
+
+
+def enter_apple_code_on_pinned_tab(task_id: str, *, session_id: str) -> str:
+    """Private local handoff: use only the Apple iframe in the already-selected CDP session.
+
+    Unlike the generic tool, this never searches other tabs or falls back to a top-level OTP form.
+    """
+    if not session_id:
+        return json.dumps(_MOVED)
+    page = _CheckedPage(_APPLE_ACCOUNT_ORIGIN, session=session_id)
+    with _pinned_page_session(task_id, page) as unpinned:
+        if unpinned is not None:
+            return json.dumps(unpinned)
+        return _try_apple_frame(task_id) or json.dumps({"success": False, "error_type": "no_code_field"})
+
+
 def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effective_task_id: str,
-                        nonce: str) -> str:
+                        nonce: str, *, context_id: Optional[int] = None) -> str:
     """Inspect the page for its code field (stamping under ``nonce``) and write the code (minted, else
     asked of the user)."""
     from agent.redact import register_vault_redaction_value
     from agent.vault_backends.unlock import can_prompt_here, get_code_prompt_callback
     from agent.vault_login_classifier import (LoginControl, build_fill_js, build_inspection_js, build_otp_fills,
-                                              classify_otp_controls)
+                                              classify_otp_controls, select_numbered_otp_controls)
 
     site = origin.split("://", 1)[-1]
-    inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
+    inspection = build_inspection_js(nonce)
+    if context_id is None:
+        inspect = _eval_js(effective_task_id, inspection)
+    else:
+        inspect = _eval_js(effective_task_id, _guard_apple_code_frame(inspection), context_id=context_id)
     raw_controls = _parse_json_result(inspect.get("result")) if inspect.get("success") else None
     if isinstance(raw_controls, str):
         raw_controls = _parse_json_result(raw_controls)
     otp_controls = classify_otp_controls([LoginControl.from_dict(r) for r in (raw_controls or []) if isinstance(r, dict)])
+    if context_id is not None:
+        otp_controls = select_numbered_otp_controls(otp_controls)
+    elif not otp_controls and not handle and origin == _APPLE_ACCOUNT_ORIGIN:
+        # Private prompts only: never mint or reroute a saved authenticator code across origins.
+        embedded = _try_apple_frame(effective_task_id)
+        if embedded is not None:
+            return embedded
     if not otp_controls:
         return json.dumps({"success": False, "error_type": "no_code_field",
                            "error": ("No one-time-code field on the current page. If the site wants a passkey, hardware key or "
@@ -634,11 +700,22 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
 
     def write(code: str, source: str) -> str:
         register_vault_redaction_value(code)
-        fills = build_otp_fills(otp_controls, code)
-        result = _eval_js_secret(effective_task_id, build_fill_js(fills, expected_origin=origin, nonce=nonce))
+        if context_id is None:
+            fills = build_otp_fills(otp_controls, code)
+            result = _eval_js_secret(effective_task_id, build_fill_js(fills, expected_origin=origin, nonce=nonce))
+        else:
+            if not re.fullmatch(r"[0-9]{6}", code):
+                return json.dumps({"success": False, "error_type": "invalid_code_format",
+                                   "error": "Apple verification requires exactly six digits. Nothing was written."})
+            fills = [{"index": b.control.index, "token": "one-time-code", "value": digit}
+                     for b, digit in zip(otp_controls, code)]
+            expression = _guard_apple_code_frame(build_fill_js(fills, expected_origin=origin, nonce=nonce))
+            result = _eval_js_secret(effective_task_id, expression, context_id=context_id)
         del code
         if not result.get("success"):
-            failed = {"success": False, "error": str(result.get("error") or "fill failed")[:200]}
+            error = ("The Apple verification frame is no longer available. Nothing further was written."
+                     if context_id is not None else str(result.get("error") or "fill failed")[:200])
+            failed = {"success": False, "error": error}
             if result.get("error_type"):
                 failed["error_type"] = result["error_type"]
             return json.dumps(failed)
@@ -648,6 +725,10 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
         if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
             return json.dumps({"success": False, "error_type": "origin_changed", "error": "The page navigated before the code could be entered. Nothing was written."})
         filled = int(parsed.get("filled", 0)) if isinstance(parsed, dict) else 0
+        if context_id is not None and filled != len(otp_controls):
+            return json.dumps({"success": False, "filled_fields": filled, "origin": origin,
+                               "error_type": "incomplete_code_fill",
+                               "error": "Apple's form changed before the full code could be entered."})
         return json.dumps({"success": bool(filled), "filled_fields": filled, "origin": origin, "source": source,
                            "next": "Submit the form (many sites auto-submit when the last digit lands)."})
 

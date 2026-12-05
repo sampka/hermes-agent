@@ -219,9 +219,40 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             return _err(e)
         return {"ok": True, "dialog": dialog.to_dict()}
 
+    def isolated_child_context(self, *, session_id: str, top_origin: str,
+                               child_origin: str, timeout: float = 5.0) -> Optional[int]:
+        """Pin an isolated world to one direct child chosen by Chromium's security origin.
+
+        Do not infer origin from an iframe's src (it can redirect or be sandboxed).
+        Ambiguous, detached and out-of-process children are left alone.
+        """
+        loop = self._loop
+        if loop is None or not loop.is_running() or self.current_page_session() != session_id:
+            return None
+
+        async def _context():
+            document = self._document_of(session_id)
+            reply = await self._cdp("Page.getFrameTree", {}, session_id=session_id, timeout=timeout)
+            tree = reply.get("result", {}).get("frameTree", {})
+            if tree.get("frame", {}).get("securityOrigin") != top_origin:
+                return None
+            ids = [f["id"] for node in tree.get("childFrames", ()) if (f := node.get("frame", {})).get("id")
+                   and f.get("securityOrigin") == child_origin]
+            if len(ids) != 1 or self.current_page_session() != session_id or self._document_of(session_id) != document:
+                return None
+            reply = await self._cdp("Page.createIsolatedWorld", {"frameId": ids[0]},
+                                    session_id=session_id, timeout=timeout)
+            context = reply.get("result", {}).get("executionContextId")
+            return context if isinstance(context, int) and self.current_page_session() == session_id else None
+
+        try:
+            return _schedule(_context(), loop, timeout=2 * timeout + 1)
+        except Exception:  # a navigation, disconnect, or out-of-process frame can invalidate discovery
+            return None
+
     def evaluate_runtime(self, expression: str, *, return_by_value: bool = True,
                          await_promise: bool = True, timeout: float = 10.0,
-                         session_id: Optional[str] = None) -> dict[str, Any]:
+                         session_id: Optional[str] = None, context_id: Optional[int] = None) -> dict[str, Any]:
         """Evaluate ``expression`` in the page's Runtime context over the live WS.
         Returns ``{"ok": True, "result", "result_type", "document"}`` or ``{"ok": False, "error"}``;
         ``document`` names the top-level document the script was sent to (see ``insert_text``).
@@ -247,6 +278,8 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
         async def _eval(params: dict[str, Any]) -> tuple[dict[str, Any], int]:
             # The document count is read on the loop BEFORE the script is sent: a navigation whose
             # event lands later (before or after the script ran) moves the count past it.
+            if context_id is not None and self.current_page_session() != session_id:
+                return {"error": {"message": _SESSION_CHANGED}}, 0
             document = self._document_of(session_id)
             return await self._cdp("Runtime.evaluate", params, session_id=session_id, timeout=timeout), document
 
@@ -254,6 +287,8 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             # userGesture: clipboard / fullscreen APIs need user activation.
             params = {"expression": expression, "returnByValue": by_value,
                       "awaitPromise": await_promise, "userGesture": True}
+            if context_id is not None:
+                params["contextId"] = context_id
             return _schedule(_eval(params), loop, timeout=timeout + 1)
 
         try:
@@ -269,6 +304,8 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             except Exception as exc2:
                 return _err(exc2)
 
+        if isinstance(response, dict) and response.get("error"):
+            return _fail("the evaluated page or frame is no longer available")
         # Response: {"result": {"result": {"type", "value", ...}, "exceptionDetails"?}}
         result_payload = response.get("result", {}) if isinstance(response, dict) else {}
         exception_details = result_payload.get("exceptionDetails")
@@ -359,16 +396,18 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
         with self._state_lock:
             self._driven_target_id = target_id
 
-    def focus_page(self, origin: str, *, accept: Optional[str] = None, timeout: float = 10.0) -> dict[str, Any]:
+    def focus_page(self, origin: str, *, accept: Optional[str] = None, target_id: Optional[str] = None,
+                   timeout: float = 10.0) -> dict[str, Any]:
         """Re-attach the supervisor's page session to an open page target on ``origin``
         (``scheme://host[:port]``). The initial attach picks the FIRST page target, but tools
         that open their own tabs (browser_exec) put the login form somewhere else. With
         ``accept`` (a JS expression) the first same-origin tab where it evaluates truthy wins,
         so a login and a checkout tab on one site resolve to the right one. When the tab browser_exec
         drives (``set_driven_target``) is on ``origin`` it is the only candidate, probe or not: on a shared
-        CDP browser the first same-origin tab can be another session's or a stale one. Returns
-        ``{"ok": True, "url", "session_id"}`` (the session it attached, for the caller to pin) or
-        ``{"ok": False, "error"}``; on failure the previous session stays."""
+        CDP browser the first same-origin tab can be another session's or a stale one. An explicit
+        ``target_id`` refuses to fall back if the selected target disappeared or left the origin.
+        Returns ``{"ok": True, "url", "session_id"}`` (the session it attached, for the caller to pin)
+        or ``{"ok": False, "error"}``; on failure the previous session stays."""
         loop = self._loop
         if loop is None or not loop.is_running():
             return _fail("supervisor loop is not running")
@@ -389,6 +428,7 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
                 try:
                     # origin="" = any http(s) page (used to FIND the login tab before its origin is known)
                     if t.get("type") == "page" and url.startswith(("http://", "https://")) \
+                            and (target_id is None or t.get("targetId") == target_id) \
                             and (not origin or normalize_origin(url) == origin):
                         candidates.append((t["targetId"], url))
                 except Exception:
@@ -400,8 +440,8 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
                 # Focus our own tab even before its form renders (the fill then finds no field) rather
                 # than let the probe fall through to another session's tab on the same origin.
                 candidates, probe = own, None
-            for target_id, url in candidates:
-                sid = await _attach(target_id)
+            for candidate_id, url in candidates:
+                sid = await _attach(candidate_id)
                 if probe:
                     probed = await self._cdp("Runtime.evaluate", {"expression": probe, "returnByValue": True},
                                              session_id=sid, timeout=timeout)
@@ -479,7 +519,12 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
         reconnect_failures, last_success_at, backoff = 0, 0.0, 0.5
         import websockets  # deferred: only supervisors that connect pay the import
         from agent.proxy_bypass import loopback_connect_kwargs
-        connect_kwargs = {"max_size": 50 * 1024 * 1024, **loopback_connect_kwargs(self.cdp_url)}
+        # This connection carries vault credentials in CDP scripts and replies. Do not let
+        # websockets emit their wire payloads even if global DEBUG logging is enabled.
+        wire_logger = logging.Logger("hermes.private_cdp_transport")
+        wire_logger.disabled = True
+        connect_kwargs = {"max_size": 50 * 1024 * 1024, "logger": wire_logger,
+                          **loopback_connect_kwargs(self.cdp_url)}
         while not self._stop_requested:
             try:
                 self._ws = await asyncio.wait_for(websockets.connect(self.cdp_url, **connect_kwargs), timeout=10.0)
