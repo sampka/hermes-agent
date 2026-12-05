@@ -299,12 +299,20 @@ def _setup_mcp_shim(agent, args: dict, ctx: InlineToolContext) -> Any:
     }, ctx)
 
 
+def _todo_list(agent, args: dict, _ctx: InlineToolContext) -> Any:
+    from tools.todo_tool import todo_tool
+
+    todos = args.get("todos")
+    result = todo_tool(todos=todos, merge=args.get("merge", False), store=agent._todo_store)
+    if todos is not None and getattr(agent, "_task_completion_guard", False) is True:
+        if "todos" in json.loads(result):
+            agent._completion_todo_active = True
+    return result
+
+
 # Order is the historical if/elif order of ``execute_tool_calls_sequential``.
 _RAW_INLINE_TOOL_EXECUTORS: dict[str, InlineToolExecutor] = {
-    "todo_list": _tool(
-        "tools.todo_tool", "todo_tool", ("todos", "todos"), ("merge", "merge", False),
-        store=lambda agent, ctx: agent._todo_store,
-    ),
+    "todo_list": _todo_list,
     # Bot Mode teammate DM is injected, not registered: only a canonical Bot
     # Chat session carries the schema, and the tool re-gates on the title.
     "message_agent": _tool(

@@ -592,6 +592,11 @@ def _guidance_parts(agent: Any) -> list[str]:
                 ("_parallel_tool_call_guidance", PARALLEL_TOOL_CALL_GUIDANCE),
             ) if getattr(agent, flag, True)
         ]
+    if (getattr(agent, "_task_completion_guard", False) is True
+            and "todo_list" in agent.valid_tool_names):
+        parts.append("For requests with multiple deliverables, use todo_list at the start and track "
+                     "each required outcome. Close an item only after verification or explicit "
+                     "cancellation. Do not respond as done while runnable items are open.")
     parts.append(_tool_guidance_block(agent))  # None/empty entries are dropped by _join_tier
     if not agent.valid_tool_names:
         return parts
